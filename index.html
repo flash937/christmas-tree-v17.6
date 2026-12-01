@@ -15,10 +15,15 @@
     color: #f6efe2;
     -webkit-font-smoothing: antialiased;
     cursor: grab;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
   }
   body.dragging { cursor: grabbing; }
 
-  canvas#sky { position: fixed; inset: 0; display: block; width: 100%; height: 100%; }
+  canvas#sky { position: fixed; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
 
   /* ===== HUD 文字层 ===== */
   .hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
@@ -95,7 +100,7 @@
     <div class="title">Merry Christmas</div>
     <div class="sub">圣诞快乐</div>
   </div>
-  <div class="tip" id="tip">拖动旋转 · 双指缩放 · 点击点亮 ✦</div>
+  <div class="tip" id="tip">单指拖拽旋转 · 双指缩放/扭转 · 双击点亮 ✦</div>
 </div>
 
 <!-- ===== 场景脚本 ===== -->
@@ -264,63 +269,124 @@
   }
 
   /* ---------- 动画状态 ---------- */
-  let angle = 0.6;
+  let angle = 0.6;            // 水平旋转 yaw
+  let pitch = 0.02;           // 俯仰 pitch
   let targetSpin = reduce ? 0 : 0.26;   // 自动旋转速度 rad/s
   let spin = targetSpin;
-  let dragging = false;
-  let dragX = 0, dragV = 0, resumeAt = 0;
+  let velYaw = 0, velPitch = 0;         // 松手后的惯性
+  let idleAt = 0;             // 自动旋转的恢复时间点
   let lastT = 0;
-  let t0 = 0;
   let tipHidden = false;
+  let apex = { x: 0, y: 0 };  // 树尖在屏幕上的位置
 
-  /* ---------- 交互 ---------- */
-  function pointerDown(e) {
-    dragging = true;
-    dragX = e.clientX;
-    dragV = 0;
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  /* ---------- 手势引擎：单指旋转 / 双指缩放+扭转 / 双击点亮 ---------- */
+  const ptrs = new Map();     // pointerId -> {x, y}
+  let pinchBase = 1, pinchZoomBase = 1, twistBase = 0, yawBase = 0;
+  let travel = 0;             // 本次按下累计位移，用来区分点击与拖拽
+  let lastTapT = 0, lastTapX = 0, lastTapY = 0;
+  let lastMoveT = 0;          // 用于估算拖拽速度（惯性）
+
+  function anchorPinch() {
+    const a = Array.from(ptrs.values());
+    if (a.length < 2) return;
+    pinchBase = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1;
+    pinchZoomBase = zoom;
+    twistBase = Math.atan2(a[1].y - a[0].y, a[1].x - a[0].x);
+    yawBase = angle;
+  }
+
+  function onDown(e) {
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 1) { travel = 0; velYaw = 0; velPitch = 0; lastMoveT = 0; }
+    if (ptrs.size === 2) anchorPinch();
     document.body.classList.add('dragging');
     if (!tipHidden) { tipEl.classList.add('hide'); tipHidden = true; }
-    e.preventDefault();
-  }
-  function pointerMove(e) {
-    if (!dragging) return;
-    const dx = e.clientX - dragX;
-    dragX = e.clientX;
-    dragV = dx * 0.006;
-    angle += dragV;
-  }
-  function pointerUp() {
-    if (!dragging) return;
-    dragging = false;
-    document.body.classList.remove('dragging');
-    resumeAt = performance.now() + 2600;
+    if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (err) {} }
   }
 
-  cv.addEventListener('pointerdown', pointerDown);
-  window.addEventListener('pointermove', pointerMove, { passive: true });
-  window.addEventListener('pointerup', pointerUp);
-  window.addEventListener('pointercancel', pointerUp);
+  function onMove(e) {
+    const p = ptrs.get(e.pointerId);
+    if (!p) return;
+    const dx = e.clientX - p.x;
+    const dy = e.clientY - p.y;
+    p.x = e.clientX; p.y = e.clientY;
+    travel += Math.abs(dx) + Math.abs(dy);
 
-  cv.addEventListener('click', function (e) {
-    if (Math.abs(dragV) > 0.02) return;
-    burst(e.clientX, e.clientY);
-  });
+    if (ptrs.size === 1) {
+      const ts = e.timeStamp || performance.now();
+      const dtm = Math.max(0.008, lastMoveT ? (ts - lastMoveT) / 1000 : 0.016);
+      lastMoveT = ts;
+
+      angle += dx * 0.0072;
+      pitch = clamp(pitch + dy * 0.0024, -0.42, 0.42);
+      // 换算成 rad/s，用于松手后的惯性滑行
+      velYaw = clamp((dx * 0.0072) / dtm, -7, 7);
+      velPitch = clamp((dy * 0.0024) / dtm, -3, 3);
+    } else if (ptrs.size >= 2) {
+      const a = Array.from(ptrs.values());
+      const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1;
+      zoom = clamp(pinchZoomBase * (d / pinchBase), 0.7, 1.5);
+      const twist = Math.atan2(a[1].y - a[0].y, a[1].x - a[0].x);
+      angle = yawBase + (twist - twistBase);
+      velYaw = 0;
+      velPitch = 0;
+    }
+    idleAt = performance.now() + 2400;
+  }
+
+  function onUp(e) {
+    const wasSingle = ptrs.size === 1;
+    const tap = wasSingle && travel < 12;
+    ptrs.delete(e.pointerId);
+
+    if (tap) {
+      const now = performance.now();
+      const isDouble = now - lastTapT < 300 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 44;
+      burst(e.clientX, e.clientY);
+      if (isDouble) {
+        zoom = clamp(zoom * 1.1, 0.7, 1.5);   // 双击再推近一点
+        lastTapT = 0;
+      } else {
+        lastTapT = now; lastTapX = e.clientX; lastTapY = e.clientY;
+      }
+    }
+
+    if (ptrs.size === 0) {
+      document.body.classList.remove('dragging');
+      idleAt = performance.now() + 2400;
+    } else if (ptrs.size >= 2) {
+      anchorPinch();
+    }
+  }
+
+  cv.addEventListener('pointerdown', onDown);
+  window.addEventListener('pointermove', onMove, { passive: false });
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
   window.addEventListener('wheel', function (e) {
     e.preventDefault();
-    zoom = Math.min(1.45, Math.max(0.72, zoom * (1 - e.deltaY * 0.0012)));
+    zoom = clamp(zoom * (1 - e.deltaY * 0.0012), 0.7, 1.5);
+    idleAt = performance.now() + 2400;
   }, { passive: false });
 
-  // 双指缩放
-  let pinchDist = 0;
-  window.addEventListener('touchmove', function (e) {
-    if (e.touches.length !== 2) return;
-    const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-    if (pinchDist) zoom = Math.min(1.45, Math.max(0.72, zoom * (d / pinchDist)));
-    pinchDist = d;
+  // 桌面端键盘：方向键旋转 / +- 缩放 / 空格随机点亮
+  window.addEventListener('keydown', function (e) {
+    const k = e.key;
+    if (k === 'ArrowLeft') { angle -= 0.12; velYaw = -0.01; }
+    else if (k === 'ArrowRight') { angle += 0.12; velYaw = 0.01; }
+    else if (k === 'ArrowUp') { pitch = clamp(pitch - 0.06, -0.42, 0.42); }
+    else if (k === 'ArrowDown') { pitch = clamp(pitch + 0.06, -0.42, 0.42); }
+    else if (k === '+' || k === '=') { zoom = clamp(zoom * 1.08, 0.7, 1.5); }
+    else if (k === '-') { zoom = clamp(zoom / 1.08, 0.7, 1.5); }
+    else if (k === ' ') { burst(rnd(W * 0.3, W * 0.7), rnd(H * 0.4, H * 0.8)); }
+    else return;
+    idleAt = performance.now() + 2400;
     e.preventDefault();
-  }, { passive: false });
-  window.addEventListener('touchend', function () { pinchDist = 0; });
+  });
 
   function burst(x, y) {
     for (let i = 0; i < 26; i++) {
@@ -405,6 +471,7 @@
   function projectTree(now) {
     proj.length = 0;
     const ca = Math.cos(angle), sa = Math.sin(angle);
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
 
     for (let i = 0; i < points.length; i++) {
       const p = points[i];
@@ -412,12 +479,15 @@
       const pz = Math.sin(p.a) * p.r;
 
       const x = px * ca - pz * sa;
-      const z = px * sa + pz * ca;
+      const zr = px * sa + pz * ca;
+      // 绕 X 轴俯仰
+      const y = p.y * cp - zr * sp;
+      const z = p.y * sp + zr * cp;
       const k = (focal / (camZ - z)) * zoom;
 
       proj.push({
         sx: W / 2 + x * k,
-        sy: groundY + p.y * k,
+        sy: groundY + y * k,
         z: z,
         k: k,
         p: p
@@ -425,6 +495,13 @@
     }
 
     proj.sort(function (a, b) { return a.z - b.z; });
+
+    // 树尖位置（供星芒定位）
+    const ty = -treeH * cp;
+    const tz = -treeH * sp;
+    const tk = (focal / (camZ - tz)) * zoom;
+    apex.x = W / 2;
+    apex.y = groundY + ty * tk;
   }
 
   function drawTree(now) {
@@ -476,8 +553,8 @@
   }
 
   function drawStar(now) {
-    const cx = W / 2;
-    const cy = groundY - treeH * 1.005 * zoom;
+    const cx = apex.x;
+    const cy = apex.y;
     const pulse = 0.7 + 0.3 * Math.sin(now * 0.0022);
 
     // 光晕
@@ -619,8 +696,27 @@
     const dt = lastT ? Math.min((now - lastT) / 1000, 0.05) : 0.016;
     lastT = now;
 
-    if (!dragging) {
-      if (now > resumeAt) spin += (targetSpin - spin) * Math.min(1, dt * 2.2);
+    if (ptrs.size === 0) {
+      // 惯性滑行（速度按 rad/s 衰减）
+      if (Math.abs(velYaw) > 0.02) {
+        angle += velYaw * dt;
+        velYaw *= Math.exp(-4.5 * dt);
+      } else {
+        velYaw = 0;
+      }
+      if (Math.abs(velPitch) > 0.02) {
+        pitch = clamp(pitch + velPitch * dt, -0.42, 0.42);
+        velPitch *= Math.exp(-4.5 * dt);
+      } else {
+        velPitch = 0;
+      }
+
+      // 空闲后自动旋转淡入
+      if (now > idleAt && velYaw === 0) {
+        spin += (targetSpin - spin) * Math.min(1, dt * 2.2);
+      } else {
+        spin *= Math.exp(-4 * dt);
+      }
       angle += spin * dt;
     } else {
       spin = 0;
